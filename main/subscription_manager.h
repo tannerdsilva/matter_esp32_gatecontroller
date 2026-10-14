@@ -22,6 +22,7 @@ typedef enum {
 typedef struct {
 	chip::NodeId node_id;
 	chip::EndpointId endpoint_id;
+	chip::FabricIndex fabric_index;			// fabric the binding lives on (needed to handle removal)
 	uint32_t cluster_id;
 	subscription_state_t state;
 	int retry_count;
@@ -35,11 +36,20 @@ void subscription_manager_start_watchdog(void);
 // initialize the subscription manager
 void subscription_manager_init(void);
 
-// called when a binding is removed (fabric removed, etc.)
+// called when the binding for node_id disappears (bindings-changed or fabric removal).
+// Clears the tracked target - not just the state - so that the untracked-binding scan
+// can re-arm if the controller binds a replacement sensor, and reports the closure
+// position as unknown.
 void subscription_manager_on_binding_removed(chip::NodeId node_id);
 
+// called when a fabric is removed: drops the tracked binding if it belongs to that fabric
+void subscription_manager_on_fabric_removed(chip::FabricIndex fabric_index);
+
+// copy out the tracked binding target. Returns false when no binding is tracked.
+bool subscription_manager_get_tracked(subscription_binding_t *out);
+
 // called to start or revive a subscription.
-void subscription_manager_start_or_revive(chip::NodeId node_id, chip::EndpointId endpoint_id, uint32_t cluster_id);
+void subscription_manager_start_or_revive(chip::NodeId node_id, chip::EndpointId endpoint_id, uint32_t cluster_id, chip::FabricIndex fabric_index);
     
 // call this from OnError/OnDone callbacks in BooleanStateReadCallback
 void subscription_manager_on_subscription_failed(void);
