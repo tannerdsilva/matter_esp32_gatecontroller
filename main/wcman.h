@@ -52,6 +52,18 @@ void gate_controller_button_press(void);
 void gate_controller_on_contact_changed(bool is_closed);
 
 /**
+ * Publish a concrete starting position (assumed open) once the window covering
+ * endpoint exists, before the node is started.
+ *
+ * Controllers build their entity model from what the device reports at
+ * commissioning time, and Home Assistant skips a schema whose required
+ * attribute is null. A null CurrentPositionLiftPercent100ths therefore costs
+ * the whole cover entity, so a concrete value is always reported and
+ * "unknown" stays internal.
+ */
+void gate_controller_publish_initial_position(void);
+
+/**
  * Drop all position knowledge and clear the reported position. Called when the
  * contact-sensor subscription is lost. Signature shared with
  * subscription_manager.cpp.

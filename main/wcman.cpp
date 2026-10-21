@@ -103,6 +103,18 @@ static void settle_target_to_position(void)
     Attributes::TargetPositionLiftPercent100ths::Set(wc_endpoint_id, position);
 }
 
+/* Controllers build their entity model from the values present when they
+   commission the device, and Home Assistant drops a window covering entirely
+   when the attribute its discovery schema keys on is null. So a concrete
+   position is always published; "position unknown" is internal state only. */
+static void publish_assumed_open(chip::EndpointId endpoint_id)
+{
+    NPercent100ths position;
+    position.SetNonNull((uint16_t)WC_PERCENT100THS_MIN_OPEN);
+    LiftPositionSet(endpoint_id, position);
+    Attributes::TargetPositionLiftPercent100ths::Set(endpoint_id, (uint16_t)WC_PERCENT100THS_MIN_OPEN);
+}
+
 static void watchdog_stop(void)
 {
     if (s_motion_watchdog) {
@@ -167,17 +179,29 @@ static CHIP_ERROR request_move(MoveIntent intent)
 
     bool already_there = s_position_known && (want_open ? !s_position_closed : s_position_closed);
 
+    /* This closure has two positions. Anything else the cluster server may have
+       written into the target (a GoToLiftPercentage for an intermediate value)
+       is snapped onto an extreme here, so the reported target never promises a
+       position the gate cannot reach. */
+    const uint16_t target_extreme =
+        want_open ? (uint16_t)WC_PERCENT100THS_MIN_OPEN : (uint16_t)WC_PERCENT100THS_MAX_CLOSED;
+
     if (intent != MoveIntent::kToggle && already_there) {
         /* Asked to open an open closure (or close a closed one): nothing to do.
            Deliberately does not consume the debounce window, so the opposite
            command right after this one still gets through. */
-        ESP_LOGI(TAG, "closure is already %s -- no relay pulse", want_open ? "open" : "closed");
+        Attributes::TargetPositionLiftPercent100ths::Set(wc_endpoint_id, target_extreme);
+        ESP_LOGI(TAG, "closure is already %s -- no relay pulse, target snapped to %u",
+                 want_open ? "open" : "closed", (unsigned)target_extreme);
     } else if (debounce_check() == false) {
         ESP_LOGW(TAG, "debounce window still open -- move request dropped, relay not pulsed");
         result = CHIP_ERROR_INCORRECT_STATE;
     } else {
         /* The gate controller decides the direction; we only predict it. */
         bool will_open = s_position_known ? s_position_closed : want_open;
+
+        Attributes::TargetPositionLiftPercent100ths::Set(
+            wc_endpoint_id, will_open ? (uint16_t)WC_PERCENT100THS_MIN_OPEN : (uint16_t)WC_PERCENT100THS_MAX_CLOSED);
 
         motor_relay_toggle_async();
 
@@ -225,8 +249,13 @@ CHIP_ERROR MyWindowCoveringManager::HandleMovement(WindowCoveringType type)
        is treated as "go to the opposite extreme"; the sensor reports where the
        closure actually ended up and the target is settled there. */
     bool want_open = (target.Value() <= (WC_PERCENT100THS_MAX_CLOSED / 2));
-    ESP_LOGI(TAG, "movement request: target %u (%.2f%%), closure to %s", (unsigned)target.Value(),
-             (double)(target.Value() / 100.0), want_open ? "open" : "close");
+    bool extreme   = (target.Value() == WC_PERCENT100THS_MIN_OPEN ||
+                      target.Value() == WC_PERCENT100THS_MAX_CLOSED);
+
+    ESP_LOGI(TAG, "movement request: target %u (%.1f%%)%s -> %s", (unsigned)target.Value(),
+             (double)(target.Value() / 100.0),
+             extreme ? "" : " (intermediate, snapping to nearest extreme)",
+             want_open ? "open" : "close");
 
     return request_move(want_open ? MoveIntent::kOpen : MoveIntent::kClose);
 }
@@ -263,6 +292,24 @@ CHIP_ERROR MyWindowCoveringManager::HandleStopMotion(void)
 /* -------------------------------------------------------------------------- */
 /* Entry points                                                               */
 /* -------------------------------------------------------------------------- */
+
+void gate_controller_publish_initial_position(void)
+{
+    if (xSemaphoreTake(data_model_mux, pdMS_TO_TICKS(kLockWaitMs)) != pdTRUE) {
+        ESP_LOGE(TAG, "failed to acquire the data model lock -- initial position not published");
+        return;
+    }
+
+    /* Assumed open until the contact sensor says otherwise: the same
+       assumption request_move() makes when it has no position. */
+    publish_assumed_open(wc_endpoint_id);
+    s_position_known  = false;
+    s_position_closed = false;
+
+    ESP_LOGI(TAG, "initial position published: open (assumed until the contact sensor reports)");
+
+    xSemaphoreGive(data_model_mux);
+}
 
 esp_err_t gate_controller_init(void)
 {
@@ -343,16 +390,20 @@ void set_window_covering_to_unknown(uint16_t endpoint_id)
         return;
     }
 
-    NPercent100ths position; /* null: position unknown */
-    LiftPositionSet(endpoint_id, position);
-    Attributes::TargetPositionLiftPercent100ths::SetNull(endpoint_id);
+    NPercent100ths current;
+    Attributes::CurrentPositionLiftPercent100ths::Get(endpoint_id, current);
+    if (current.IsNull()) {
+        /* Nothing has ever been published (boot with no sensor yet): a null
+           report costs the whole cover entity, so publish a concrete one. */
+        publish_assumed_open(endpoint_id);
+    }
 
     s_position_known  = false;
     s_position_closed = false;
     s_move_in_flight  = false;
     watchdog_stop();
 
-    ESP_LOGW(TAG, "closure position is unknown (contact sensor unavailable)");
+    ESP_LOGW(TAG, "contact sensor unavailable -- internal position unknown, last reported position kept");
 
     xSemaphoreGive(data_model_mux);
 }

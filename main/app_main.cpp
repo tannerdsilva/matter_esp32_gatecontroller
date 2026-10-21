@@ -130,18 +130,81 @@ static esp_err_t create_window_covering_endpoint(esp_matter::node_t *node) {
 	wc_config.config_status = WC_CONFIG_STATUS;
 	wc_config.operational_status = 0;
 	wc_config.mode = 0;
-	wc_config.feature_flags = chip::to_underlying(chip::app::Clusters::WindowCovering::Feature::kLift) |
-				  chip::to_underlying(chip::app::Clusters::WindowCovering::Feature::kPositionAwareLift);
-	/* features.position_aware_lift is left at its defaults: both positions report
-	   null until the contact sensor has told us where the closure is. */
+	wc_config.feature_flags = chip::to_underlying(chip::app::Clusters::WindowCovering::Feature::kLift);
+	/*
+	   FeatureMap is deliberately Lift only -- *not* PositionAwareLift.
+
+	   esp-matter's position_aware_lift::add() creates the two position attributes
+	   and the GoToLiftPercentage command in a single block
+	   (components/esp_matter/data_model/esp_matter_feature.cpp:789-812). HA grants its
+	   SET_POSITION feature -- the 0-100 slider -- purely on GoToLiftPercentage being in
+	   AcceptedCommandList, so advertising the feature is what put a precise-position
+	   control onto a gate that only has two positions.
+
+	   So the position attributes are created by hand below instead: the cover still
+	   reports Open/Closed, and nothing offers to drive it to 37 %.
+	*/
 	wc_config.delegate = &s_cover_delegate;
 
-	if (!esp_matter::cluster::window_covering::create(wc_endpoint, &wc_config, esp_matter::CLUSTER_FLAG_SERVER)) {
+	esp_matter::cluster_t *wc_cluster =
+		esp_matter::cluster::window_covering::create(wc_endpoint, &wc_config, esp_matter::CLUSTER_FLAG_SERVER);
+	if (!wc_cluster) {
 		ESP_LOGE(TAG_ENDPOINT_INIT, "failed to create window covering cluster");
 		return ESP_FAIL;
 	}
 
-	ESP_LOGI(TAG_ENDPOINT_INIT, "window covering cluster created (Lift + PositionAwareLift, delegate registered)");
+	/* Position reporting without position control: 0 = fully open, which is what the
+	   firmware assumes until the contact sensor says otherwise. */
+	esp_matter::cluster::window_covering::attribute::create_current_position_lift_percent_100ths(
+		wc_cluster, nullable<uint16_t>(WC_PERCENT100THS_MIN_OPEN));
+	esp_matter::cluster::window_covering::attribute::create_target_position_lift_percent_100ths(
+		wc_cluster, nullable<uint16_t>(WC_PERCENT100THS_MIN_OPEN));
+
+	/*
+	   chip's WindowCovering server only hands UpOrOpen/DownOrClose to the delegate
+	   when the matching PositionAware bit is in FeatureMap
+	   (window-covering-server.cpp:657-675). Without that bit the server answers
+	   Success and does nothing at all -- which is why open/close silently did
+	   nothing while StopMotion, which has no such gate, still worked.
+
+	   The bit has to be advertised, but esp-matter's position_aware_lift::add() is
+	   also what creates GoToLiftPercentage, and that command is what puts HA's
+	   0-100 slider on the entity. So raise the bit on the FeatureMap attribute the
+	   same way that helper does, without creating the command.
+	*/
+	{
+		esp_matter::attribute_t *feature_map = esp_matter::attribute::get(
+			wc_cluster, chip::app::Clusters::Globals::Attributes::FeatureMap::Id);
+		esp_matter_attr_val_t val = esp_matter_invalid(NULL);
+		if (!feature_map || esp_matter::attribute::get_val(feature_map, &val) != ESP_OK) {
+			ESP_LOGE(TAG_ENDPOINT_INIT,
+				 "could not read the cluster feature map -- open/close will not reach the delegate");
+		} else {
+			val.val.u32 |= chip::to_underlying(chip::app::Clusters::WindowCovering::Feature::kPositionAwareLift);
+			esp_matter::attribute::set_val(feature_map, &val, false);
+		}
+	}
+
+	ESP_LOGI(TAG_ENDPOINT_INIT,
+		 "window covering cluster created (Lift, position reported, no GoTo command, delegate registered)");
+
+	/* Assert both invariants at boot: the delegate gate (PAL bit) is satisfied and
+	   the slider-triggering command (GoToLiftPercentage) is still absent. */
+	{
+		esp_matter::attribute_t *fm_attr = esp_matter::attribute::get(
+			wc_cluster, chip::app::Clusters::Globals::Attributes::FeatureMap::Id);
+		esp_matter_attr_val_t fm = esp_matter_invalid(NULL);
+		uint32_t feature_map_value = 0;
+		if (fm_attr && esp_matter::attribute::get_val(fm_attr, &fm) == ESP_OK) {
+			feature_map_value = fm.val.u32;
+		}
+		esp_matter::command_t *goto_cmd = esp_matter::command::get(
+			wc_cluster, chip::app::Clusters::WindowCovering::Commands::GoToLiftPercentage::Id,
+			esp_matter::COMMAND_FLAG_ACCEPTED);
+		ESP_LOGI(TAG_ENDPOINT_INIT, "FeatureMap=0x%08" PRIx32 ", GoToLiftPercentage advertised: %s",
+			 feature_map_value,
+			 goto_cmd ? "YES -- HA will show the 0-100 slider" : "no -- open/close/stop only");
+	}
 	return ESP_OK;
 }
 
@@ -454,6 +517,13 @@ static esp_err_t init_binding_cluster(esp_matter::node_t *node) {
 }
 
 extern "C" void app_main() {
+	/* Put the relay in its idle (contact open) state before anything else: from
+	   reset until this runs the pin is not driven, and the output latch sits at
+	   0, which with an active LOW module holds the gate controller's input
+	   closed. Keep this the first statement. Safe to call again later -
+	   motor_relay_init() is idempotent. */
+	motor_relay_init();
+
 	data_model_mux = xSemaphoreCreateMutex();
 	if (!data_model_mux) {
 		ESP_LOGE(TAG, "❌ Failed to create data model mutex");
@@ -494,6 +564,10 @@ extern "C" void app_main() {
 	================================================================ */
 	err = create_window_covering_endpoint(data_node);
 	ABORT_APP_ON_FAILURE(err == ESP_OK, ESP_LOGE(TAG, "failed to create window covering endpoint"));
+
+	/* A controller only builds a cover entity from a non-null position, so the
+	   endpoint must publish one before the node starts commissioning. */
+	gate_controller_publish_initial_position();
 
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
     /* Set OpenThread platform config */
